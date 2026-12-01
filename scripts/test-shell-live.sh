@@ -473,9 +473,81 @@ export default class ProbeExtension {
         // below, while every actor in the popup is still the one that was
         // measured.
         this._measureWheel(ind, scroll, problems,
-            () => this._hotToggle(ind, scroll, problems,
-                () => this._measureLimitChange(ind, problems,
-                    () => this._finishMeasure(ind, scroll, problems, workArea, limit))));
+            () => this._measureRealHistory(ind, scroll, problems,
+                () => this._hotToggle(ind, scroll, problems,
+                    () => this._measureLimitChange(ind, problems,
+                        () => this._finishMeasure(ind, scroll, problems, workArea, limit)))));
+    }
+
+    // The load the complaint came from, through the real path: entries pushed
+    // into the clipboard manager, rendered by `_renderHistory()`'s incremental
+    // row reuse, not placeholder rows added straight to the section. What has
+    // to hold is the same invariant — the dropdown does not scroll at all, the
+    // list does.
+    _measureRealHistory(ind, scroll, problems, next) {
+        const settings = ind._extension?._settings;
+        const manager = ind._extension?._clipboardManager;
+        const section = ind._features?.find(f => f.id === 'clipboard')
+            ?._historySection;
+        if (!settings || !manager || !section) {
+            next();
+            return;
+        }
+
+        const saved = manager.history.slice();
+        const original = settings.get_int('history-size');
+        // More than the old default of 15 by an order of magnitude, and past
+        // the height of any screen once rendered.
+        const target = Math.min(original, 120);
+        settings.set_int('history-size', target);
+
+        const beforeRows = section.box.get_children().length;
+        const beforeEntries = manager.history.length;
+        const started = GLib.get_monotonic_time();
+        for (let i = 0; i < target; i++)
+            manager._pushText(`bulk entry ${i} with enough text to keep the row honest`);
+        const elapsed = Math.round((GLib.get_monotonic_time() - started) / 1000);
+
+        const entries = manager.history.length;
+        const rows = section.box.get_children().length;
+        log(`BULK limit=${target} entries=${entries} rows=${rows} before=${beforeEntries}/${beforeRows} ms=${elapsed}`);
+
+        if (entries !== target)
+            problems.push(`bulk history holds ${entries} entries, expected ${target}`);
+        // One new row per new entry, and the rows already on screen reused: the
+        // incremental path must neither drop nor duplicate.
+        const addedRows = rows - beforeRows;
+        const addedEntries = entries - beforeEntries;
+        if (addedRows !== addedEntries)
+            problems.push(`bulk render added ${addedRows} rows for ${addedEntries} entries`);
+
+        // Let the clamp apply before reading it back: the style written in this
+        // turn is only allocated on the next frame.
+        const inner = section.scrollView;
+        const clamp = Number(inner.style.match(/max-height:\s*(\d+)px/)?.[1] ?? 0);
+        const [, rowNatural] = section.box.get_preferred_height(-1);
+        const [adjustValue, , upper, , , pageSize] = inner.vadjustment.get_values();
+        const [outerValue, , outerUpper, , , outerPage] =
+            scroll.vadjustment.get_values();
+        log(`BULK-CLAMP rows=${rows} natural=${rowNatural} clamp=${clamp} inner=${Math.round(adjustValue)}/${upper} page=${pageSize} outer=${Math.round(outerValue)} upper=${outerUpper} page=${outerPage}`);
+
+        if (!(clamp > 0))
+            problems.push('bulk history section is not clamped');
+        if (rowNatural <= clamp)
+            problems.push(`bulk history does not overflow: natural=${rowNatural} clamp=${clamp}`);
+        // The one property the whole change is about.
+        if (outerUpper > outerPage + 2)
+            problems.push(`bulk history made the dropdown scroll: outer upper=${outerUpper} page=${outerPage}`);
+        if (!(upper > pageSize))
+            problems.push(`bulk history list has nothing to scroll: upper=${upper} page=${pageSize}`);
+
+        // Restore the fixture for the checks that follow.
+        settings.set_int('history-size', original);
+        manager._history.length = 0;
+        manager._history.push(...saved);
+        manager._persistNow();
+        manager.emit('history-changed');
+        next();
     }
 
     // Raising history-size has to redraw the list right away: the rows that the
@@ -821,7 +893,7 @@ run_shell seed "$LOG1" "PROBE SEEDED"
 # --- run 2: a fresh shell must restore it ---------------------------------
 LOG2="$WORK/run2.log"
 run_shell verify "$LOG2" "PROBE OK"
-grep -E "PROBE (MENU|POPUP|SCROLL|OUTER|HISTORY|WHEEL|BOX|FILL|LIMIT)" "$LOG2" | sed 's/^/     /'
+grep -E "PROBE (MENU|POPUP|SCROLL|OUTER|HISTORY|WHEEL|BOX|FILL|LIMIT|BULK)" "$LOG2" | sed 's/^/     /'
 if grep -q "PROBE OK" "$LOG2"; then
     echo "ok   live shell: history restored + menu clamped and scrollable"
 else
