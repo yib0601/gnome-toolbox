@@ -521,8 +521,9 @@ export default class ProbeExtension {
         if (addedRows !== addedEntries)
             problems.push(`bulk render added ${addedRows} rows for ${addedEntries} entries`);
 
-        // Let the clamp apply before reading it back: the style written in this
-        // turn is only allocated on the next frame.
+        // The clamp is read off the style string, not off the allocation: the
+        // string is what syncHeight() just wrote, and waiting a frame would
+        // also let the outer viewport settle and hide a real overflow.
         const inner = section.scrollView;
         const clamp = Number(inner.style.match(/max-height:\s*(\d+)px/)?.[1] ?? 0);
         const [, rowNatural] = section.box.get_preferred_height(-1);
