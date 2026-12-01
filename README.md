@@ -106,6 +106,23 @@ appindicator 可比对，仅允许 import 路径等机械改动，不掺入自�
 
 两个必须照着 shell 源码写的地方：Clutter 拒绝给「已有 parent」的 actor 换父（`g_warning` 后什么也不做），所以先 `bin.child = null` 再 `scroll.set_child(box)`，销毁时反向同理；`St.ScrollView` 只有在 `vscrollbar_policy != NEVER` 时 min-height 才返回 0，否则视口不肯缩小、限高失效。
 
+### 分区内部视口（`core/scrollsection.js`）
+
+光有一层视口不够：剪贴板历史能长到几十行，同屏还有电源、磁盘、播放器等固定行，整菜单一起滚就永远看不到底部功能。`ScrollSection extends PopupMenu.PopupMenuSection` 给单个分区自己的 `St.ScrollView`：
+
+- 视口高度按预算算：`host.contentBudget()`（外层视口算出来的内容高）减去菜单盒里**除自己以外**的可见行高，得到本分区能拿的余量 `leftover`；行数不够就用自然高度（短历史不留空位），超过 `leftover` 就卡在 `leftover`。恒有 `others + 可用高度 <= 预算`，这是外层视口拿不到可滚量的前提。
+- 估出来的高度会和实际排布差几 px（主题 padding、分隔线 margin、行文字换行）。`_correctOverflow()` 在样式生效后的空闲帧回读外层 `vadjustment` 的 `upper - page_size`，把这点溢出从自身高度里再扣掉，直到外层 `upper == page`。少这一步时探针实测外层多出 3px 可滚量——正是「整个下拉在动」。
+- 高度**两端钉死**：`min-height` 与 `max-height` 写同一个值。只写 `max-height` 时，菜单盒一旦整体溢出，`St.BoxLayout` 会把子项压向各自 minimum，而 `St.ScrollView` 的 minimum 高度是 0，视口会塌成 1px（探针实测 `innerAlloc=1`）。
+- 内层视口 `y_expand: false`。`y_expand` 子项吃的是「剩余高度」，溢出时剩余为负，同样把视口压没。
+- 只有内容真的超出才把 `vscrollbar_policy` 切到 `AUTOMATIC` 并挂 `scrolled` 伪类；短历史不占滚动条宽度、不留空位。
+- 本分区是**唯一**该滚的视口；外层只在「其它行自己就吃完预算」时才滚，属于兜底。
+- 内外视口互斥：`MenuScroll` 的 `active-changed` 处理会跳过「祖先链里有 `St.ScrollView`」的行，键盘在分区内移动不会把整个下拉菜单一起滚走。
+- 分区销毁有 `_destroyed` 重入保护：`PopupMenuBase.destroy()` 会 destroy 自己的 actor，而 actor 的 `destroy` 信号又回调 `this.destroy()`。
+
+分区内容随菜单重建（`indicator.rebuild()` 对每个功能各跑一次 `menu.removeAll()` + `buildMenu()`），历史行必须在这之后渲染，不能只在 `enable()` 里渲染一次，否则重建出来的分区是空的。
+
+历史行按条目签名增量复用（`_syncHistoryRows()`）：一次复制只插一行、最多淘汰一行，不 `removeAll()` 重排。`history-size` 默认 120（范围 1–500），几百行时全量重建会让每次复制都跟着条目数线性变慢。`paste-on-select` 变化例外——行里的点击回调捕获了当时的取值，必须整批重建。
+
 ## 剪贴板图片记录的实现约束（GNOME 50）
 
 `features/clipboard.js` 要同时处理文本和图片，依赖以下几处 shell/St 行为（改动前对照 `shell-src/` 与 `st-clipboard.c`）：
@@ -185,7 +202,7 @@ GNOME 视频播放器（Showtime 50，Fedora 45 自带）在启动播放时会�
 |---|---|---|
 | `scripts/test-playerguard.sh` | 播放器探测 absent / healthy / hung | 自建临时 D-Bus 夹具 |
 | `scripts/test-clipstore.sh` | 快照往返、图片写入复用、孤儿 PNG 回收、隐私清空、JSON 损坏、摘要穿越 | 纯 gjs + 临时目录 |
-| `scripts/test-shell-live.sh` | 插件在真 shell 里的行为：历史与图片跨重启恢复、隐私模式清空、`history-size` 调小同步裁剪快照、菜单钳在工作区内、滚到底看得到最后一行、热启停后历史与视口都在 | 私有 `XDG_*` + 私有 session bus 的 `gnome-shell --headless` |
+| `scripts/test-shell-live.sh` | 插件在真 shell 里的行为：历史与图片跨重启恢复、隐私模式清空、`history-size` 调小同步裁剪快照、菜单钳在工作区内、150 条历史下外层视口无可滚量且内层可滚、指针落在历史视口上、滚到底看得到最老一行、热启停后历史与视口都在 | 私有 `XDG_*` + 私有 session bus 的 `gnome-shell --headless` |
 
 `test-shell-live.sh` 装一份真插件加一个只做测量的探针扩展，多次启动 shell 分别充当「写入」与「重启后校验」，每轮拿到探针标记就杀掉整个进程组提前收工，跑一次约 40 秒。它对 `f2d8830`（本次改动之前）是红的：`history not restored: []`、`no viewport installed`——这两条正是「重启后历史丢失」与「菜单内容滚不到」的回归门禁。
 

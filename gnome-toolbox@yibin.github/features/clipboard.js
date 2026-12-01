@@ -33,6 +33,7 @@ import * as Signals from 'resource:///org/gnome/shell/misc/signals.js';
 import {PanelFeature} from '../core/feature.js';
 import {getVirtualKeyboard} from '../core/input.js';
 import {ClipboardStore} from '../core/clipstore.js';
+import {ScrollSection} from '../core/scrollsection.js';
 
 // The mimetypes St.Clipboard itself knows about (st-clipboard.c
 // supported_mimetypes): text/plain;charset=utf-8, UTF8_STRING, text/plain,
@@ -198,10 +199,16 @@ export class ClipboardManager extends Signals.EventEmitter {
 
         this._settingsChangedId = settings.connect('changed::history-size',
             () => {
+                const before = this._history.length;
                 this._trim();
                 // The snapshot must shrink with the list, or the entries that
                 // just left memory come back on the next login.
                 this._persistNow();
+                // Raising the limit only shows up once the next copy lands
+                // otherwise, and lowering it leaves the dropped rows on
+                // screen, so the menu is redrawn when the count changed.
+                if (this._history.length !== before)
+                    this.emit('history-changed');
             });
         this._persistChangedId = settings.connect('changed::clipboard-persist',
             () => this._onPersistChanged());
@@ -737,6 +744,15 @@ export class ClipboardFeature extends PanelFeature {
         this._clipSettingsId = 0;
         this._normalizeItem = null;
         this._keybindingRegistered = false;
+        // Rows currently rendered in the history section, paired with the entry
+        // signature they stand for, so a redraw can move them instead of
+        // rebuilding a list that may be hundreds of rows long.
+        this._historyRows = [];
+        // Placeholder row shown while the history is empty, kept so the empty
+        // case does not recreate it on every copy.
+        this._emptyItem = null;
+        // paste-on-select the current rows were built with.
+        this._historyPasteOnSelect = null;
     }
 
     get id() {
@@ -774,8 +790,28 @@ export class ClipboardFeature extends PanelFeature {
         this._normalizeItem.connect('activate', () => this._normalizeNow());
         menu.addMenuItem(this._normalizeItem);
 
-        this._historySection = new PopupMenu.PopupMenuSection();
+        // The history is the one section that can be dozens of rows long, so it
+        // gets its own clamped viewport with a visible scrollbar instead of
+        // pushing everything below it out of the shared dropdown
+        // (core/scrollsection.js). The rows below stay reachable through the
+        // outer viewport.
+        this._historySection = new ScrollSection({
+            menu,
+            host: this.ctx.indicator?.menuHost ?? null,
+        });
+        // The previous section (if any) went away with menu.removeAll(), so the
+        // cached rows belong to destroyed actors and must not be reused.
+        this._historyRows = [];
+        this._emptyItem = null;
+        this._historyPasteOnSelect = null;
         menu.addMenuItem(this._historySection);
+
+        // indicator.rebuild() recreates the menu from scratch on every feature
+        // toggle (and once per feature at startup), so a section built here
+        // starts empty even when this feature is already enabled. Rendering the
+        // manager's history now keeps the list visible without waiting for the
+        // next copy.
+        this._renderHistory();
     }
 
     enable() {
@@ -817,6 +853,11 @@ export class ClipboardFeature extends PanelFeature {
         }
         this._unregisterKeybinding();
         this._normalizeItem = null;
+        // The menu and its section are gone once the extension is disabled;
+        // keeping these would hand a later render destroyed actors.
+        this._historySection = null;
+        this._historyRows = [];
+        this._emptyItem = null;
     }
 
     // Register the "convert now" accelerator straight from the gsettings array
@@ -888,23 +929,84 @@ export class ClipboardFeature extends PanelFeature {
         const section = this._historySection;
         if (!section)
             return;
-        section.removeAll();
         const history = this._clipManager.history;
         const pasteOnSelect = this.ctx.settings.get_boolean('paste-on-select');
+        // Every row's click handler captured the value it was built with, so a
+        // setting change has to rebuild the rows rather than just relabel them.
+        const pasteChanged = this._historyPasteOnSelect !== pasteOnSelect;
+        this._historyPasteOnSelect = pasteOnSelect;
 
         if (!history.length) {
-            const empty = new PopupMenu.PopupMenuItem('（空）', {reactive: false, can_focus: false});
-            empty.actor.add_style_class_name('gtb-dim');
-            section.addMenuItem(empty);
+            this._syncHistoryRows(section, [], pasteOnSelect);
+            if (!this._emptyItem) {
+                this._emptyItem = new PopupMenu.PopupMenuItem('（空）',
+                    {reactive: false, can_focus: false});
+                this._emptyItem.actor.add_style_class_name('gtb-dim');
+                section.addMenuItem(this._emptyItem);
+            }
+            section.syncHeight();
             return;
         }
 
-        for (const entry of history) {
-            const item = entry.kind === 'image'
-                ? this._buildImageItem(entry, pasteOnSelect)
-                : this._buildTextItem(entry, pasteOnSelect);
-            section.addMenuItem(item);
+        this._dropEmptyRow(section);
+        this._syncHistoryRows(section, history, pasteOnSelect, pasteChanged);
+        // The row count is what decides the clamp and whether the scrollbar
+        // shows at all, so it is recomputed here rather than on every open.
+        section.syncHeight();
+    }
+
+    // The placeholder row is not part of `_historyRows`, so it is removed here
+    // instead of by the row sync.
+    _dropEmptyRow(section) {
+        if (!this._emptyItem)
+            return;
+        this._emptyItem.destroy();
+        this._emptyItem = null;
+    }
+
+    // Bring the rows in line with `history`, reusing the ones that are still
+    // listed. A copy prepends a single row (and may drop one older row when
+    // the clipboard overwrote an earlier copy of the same content), so
+    // destroying and rebuilding the whole list would make a long history scale
+    // with the number of entries instead of with the change.
+    _syncHistoryRows(section, history, pasteOnSelect, discardSpare = false) {
+        // `discardSpare`: the reuse cache is dropped, so the previous rows are
+        // not candidates and have to be destroyed outright at the end.
+        const stale = discardSpare ? this._historyRows : [];
+        const spare = discardSpare
+            ? new Map()
+            : new Map(this._historyRows.map(row => [row.signature, row]));
+        const rows = [];
+        // Placed newest-last while walking backwards, so every row lands above
+        // the one that follows it and the final child order is newest-first.
+        let above = null;
+
+        for (let i = history.length - 1; i >= 0; i--) {
+            const entry = history[i];
+            const signature = this._clipManager._entrySignature(entry);
+            let row = spare.get(signature);
+            if (row) {
+                spare.delete(signature);
+            } else {
+                const item = entry.kind === 'image'
+                    ? this._buildImageItem(entry, pasteOnSelect)
+                    : this._buildTextItem(entry, pasteOnSelect);
+                section.addMenuItem(item);
+                row = {signature, item};
+            }
+            section.box.set_child_above_sibling(row.item.actor, above);
+            above = row.item.actor;
+            rows.unshift(row);
         }
+
+        // Rows that left the list: the oldest entries evicted by history-size,
+        // and every row at once when the paste-on-select value changed.
+        for (const row of stale)
+            row.item.destroy();
+        for (const row of spare.values())
+            row.item.destroy();
+
+        this._historyRows = rows;
     }
 
     _buildTextItem(entry, pasteOnSelect) {

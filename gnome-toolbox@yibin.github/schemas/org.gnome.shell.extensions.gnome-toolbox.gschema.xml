@@ -90,8 +90,10 @@
     </key>
     <!-- clipboard -->
     <key name="history-size" type="i">
-      <default>15</default>
+      <default>120</default>
+      <range min="1" max="500"/>
       <summary>Clipboard history size</summary>
+      <description>How many clipboard entries to keep. The menu shows them in a scrollable list.</description>
     </key>
     <key name="max-entry-length" type="i">
       <default>10000</default>

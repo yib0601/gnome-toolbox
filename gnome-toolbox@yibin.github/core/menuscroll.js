@@ -51,6 +51,26 @@ export function clampHeight(availableHeightPx) {
     return available > 0 ? available : 0;
 }
 
+/**
+ * Vertical padding + border a viewport's own theme adds around its child.
+ * `max-height` clamps the *content* box and `st_theme_node_adjust_preferred_height`
+ * then adds `height_inc` on top, so every clamp has to subtract this.
+ * @param {St.Widget} actor viewport (or any themed actor)
+ * @returns {number} chrome height in logical px
+ */
+export function chromeHeight(actor) {
+    try {
+        actor.ensure_style();
+        const node = actor.get_theme_node();
+        if (!node)
+            return 0;
+        return node.get_padding(St.Side.TOP) + node.get_padding(St.Side.BOTTOM) +
+            node.get_border_width(St.Side.TOP) + node.get_border_width(St.Side.BOTTOM);
+    } catch (e) {
+        return 0;
+    }
+}
+
 export class MenuScroll {
     /**
      * @param {object} menu PopupMenu.PopupMenu (needs .box, ._boxPointer.bin,
@@ -70,6 +90,9 @@ export class MenuScroll {
         this._openId = 0;
         this._activeId = 0;
         this._unsubscribeLayout = null;
+        // Last clamp handed to the viewport; feature sections read it as their
+        // share of the screen (contentBudget()).
+        this._contentBudget = 0;
 
         this._install();
     }
@@ -77,6 +100,16 @@ export class MenuScroll {
     /** The viewport wrapping the menu content, or null when not installed. */
     get scrollView() {
         return this._scroll;
+    }
+
+    /**
+     * Logical px the menu *content* may currently occupy: the clamp the
+     * viewport was given, i.e. the height budget the rows share. Feature-owned
+     * sections (core/scrollsection.js) subtract their own room from this.
+     * @returns {number} budget in logical px, or 0 before the first open
+     */
+    contentBudget() {
+        return this._contentBudget ?? 0;
     }
 
     destroy() {
@@ -109,6 +142,7 @@ export class MenuScroll {
         }
         this._bin = null;
         this._menu = null;
+        this._contentBudget = 0;
     }
 
     // --- internals ---------------------------------------------------------
@@ -165,6 +199,11 @@ export class MenuScroll {
             const actor = item?.actor;
             if (!this._scroll || !actor)
                 return;
+            // A row inside a section with its own viewport (core/scrollsection.js)
+            // is scrolled by that viewport: scrolling the outer one here would
+            // move the whole dropdown to reveal a row the inner one is hiding.
+            if (this._insideNestedViewport(actor))
+                return;
             try {
                 this._host.ensureVisible?.(this._scroll, actor);
             } catch (e) {
@@ -190,21 +229,25 @@ export class MenuScroll {
         // out of the budget or the popup grows past the gap we reserved.
         const available = clampHeight(this._host.availableHeight?.() ?? 0) -
             this._chromeHeight(scroll);
+        this._contentBudget = available > 0 ? Math.floor(available) : 0;
         scroll.style = available > 0 ? `max-height: ${available}px;` : '';
     }
 
     // Vertical padding + border the viewport's own theme adds around its child.
     _chromeHeight(scroll) {
-        try {
-            scroll.ensure_style();
-            const node = scroll.get_theme_node();
-            if (!node)
-                return 0;
-            return node.get_padding(St.Side.TOP) + node.get_padding(St.Side.BOTTOM) +
-                node.get_border_width(St.Side.TOP) + node.get_border_width(St.Side.BOTTOM);
-        } catch (e) {
-            return 0;
+        return chromeHeight(scroll);
+    }
+
+    // True when `actor` sits inside another St.ScrollView between the menu box
+    // and itself (a feature-owned section viewport). Submenus are St.ScrollViews
+    // too, but they are not ancestors of their own source row.
+    _insideNestedViewport(actor) {
+        for (let parent = actor.get_parent(); parent && parent !== this._scroll;
+            parent = parent.get_parent()) {
+            if (parent instanceof St.ScrollView)
+                return true;
         }
+        return false;
     }
 
     // A freshly opened menu starts at the newest entries, like every other

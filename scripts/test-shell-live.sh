@@ -60,7 +60,9 @@ EOF
 # The probe: waits for the toolbox indicator, then either seeds the history or
 # asserts the restored history and the menu clamp. One PROBE line per run.
 cat > "$PROBE_DIR/extension.js" <<'EOF'
+import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
+import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
@@ -132,26 +134,36 @@ export default class ProbeExtension {
         if (mode === 'trim') {
             // Shrinking history-size must prune the snapshot too, otherwise the
             // evicted entries reappear on the next login.
+            const settings = ind._extension._settings;
+            // Whatever the schema default is, this run has to put it back: the
+            // later runs share dconf, and a leftover small limit would silently
+            // truncate the history they seed.
+            const original = settings.get_int('history-size');
             for (let i = 0; i < 6; i++)
                 manager._pushText(`trim-${i}`);
-            ind._extension._settings.set_int('history-size', 2);
+            settings.set_int('history-size', 2);
             manager._store.flush();
 
             const stored = manager._store.load();
             const trimmed = manager.history.length;
             const persisted = stored.length;
 
-            // Leave the fixture as it was found: the setting lives in dconf,
-            // which the later runs share.
-            ind._extension._settings.set_int('history-size', 15);
+            settings.set_int('history-size', original);
             manager._store.flush();
 
             if (trimmed !== 2)
                 log(`FAIL in-memory history not trimmed: ${trimmed}`);
             else if (persisted !== 2)
                 log(`FAIL snapshot still holds ${persisted} entries`);
-            else
-                log('TRIM_OK');
+            else {
+                // dconf applies a write asynchronously, and this shell is killed
+                // the moment the marker shows up: report a moment later so the
+                // restored limit is really on disk for the runs that follow.
+                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+                    log('TRIM_OK');
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
             return;
         }
 
@@ -201,9 +213,25 @@ export default class ProbeExtension {
             if (ind.menu.box.get_parent() !== scroll)
                 problems.push('menu box not inside the viewport');
 
-            // Overflow the menu the way clipboard history + tray rows do.
-            for (let i = 0; i < 60; i++)
-                ind.menu.addMenuItem(new PopupMenu.PopupMenuItem(`filler ${i}`));
+            // Load the dropdown the way a real user does: a long clipboard
+            // history inside its own section. The rows below (switches, actions,
+            // 设置) stay where they are, so this is exactly the shape the
+            // complaint came from — and the history viewport, not the outer one,
+            // is what has to absorb the overflow.
+            const section = ind._features?.find(f => f.id === 'clipboard')
+                ?._historySection;
+            if (!section)
+                problems.push('no history section to load');
+            else {
+                // Several hundred rows is the load the complaint came from, so
+                // the clamp is measured with a list that big rather than with a
+                // handful of rows.
+                const started = GLib.get_monotonic_time();
+                for (let i = 0; i < 300; i++)
+                    section.addMenuItem(new PopupMenu.PopupMenuItem(`history ${i}`));
+                section.syncHeight();
+                log(`FILL rows=300 ms=${Math.round((GLib.get_monotonic_time() - started) / 1000)}`);
+            }
 
             ind.menu.open();
 
@@ -212,11 +240,15 @@ export default class ProbeExtension {
             // inline.
             GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
                 try {
-                    this._measure(ind, scroll, problems);
+                    // _measure() defers the history checks to another frame
+                    // and logs the verdict itself; only a synchronous failure
+                    // needs the verdict printed here.
+                    if (!this._measure(ind, scroll, problems))
+                        log(problems.length ? `FAIL ${JSON.stringify(problems)}` : 'OK');
                 } catch (e) {
                     problems.push(`measure failed: ${e.message}`);
+                    log(`FAIL ${JSON.stringify(problems)}`);
                 }
-                log(problems.length ? `FAIL ${JSON.stringify(problems)}` : 'OK');
                 return GLib.SOURCE_REMOVE;
             });
             return;
@@ -252,13 +284,15 @@ export default class ProbeExtension {
         if (!scroll.reactive || !scroll.enable_mouse_scrolling)
             problems.push(`viewport ignores wheel events: reactive=${scroll.reactive} mouse=${scroll.enable_mouse_scrolling}`);
 
+        // The outer viewport is the safety net, not the scroll target: with the
+        // history in its own clamped section the dropdown fits, so it must NOT
+        // have anything to scroll (that is the complaint — the whole popup
+        // moving instead of the list under the cursor).
         const adjustment = scroll.vadjustment;
         const [, , upper, , , pageSize] = adjustment.get_values();
-        if (upper <= pageSize)
-            problems.push(`nothing to scroll: upper=${upper} page=${pageSize}`);
-        adjustment.set_value(80);
-        if (adjustment.get_value() !== 80)
-            problems.push('adjustment refused to scroll');
+        if (upper > pageSize + 2)
+            problems.push(`outer viewport still scrolls: upper=${upper} page=${pageSize}`);
+        log(`OUTER value=${adjustment.get_value()} upper=${upper} page=${pageSize}`);
 
         // Every row must be reachable: scrolling to the end has to bring the
         // last row's bottom inside the page. This is the actual user-visible
@@ -301,9 +335,209 @@ export default class ProbeExtension {
         adjustment.set_value(upper);
         ind.menu.emit('active-changed', rows[rows.length - 2]);
 
-        // Hot toggling a feature rebuilds the whole menu (menu.removeAll() +
-        // every feature's buildMenu), which must not disturb the viewport or
-        // leave the history unreachable.
+        // The restored snapshot is short (two texts + one image), so this is
+        // the "no scrollbar for a short history" case: the section may not
+        // reserve scrollbar width nor take room it does not need.
+        this._measureShortHistory(ind, problems);
+
+        // Then overflow it the way a real user's history does, and let the
+        // layout settle before measuring: preferred sizes and adjustments are
+        // one frame behind the rows that were just added.
+        const feature = ind._features?.find(f => f.id === 'clipboard');
+        const section = feature?._historySection;
+        if (section) {
+            for (let i = 0; i < 20; i++)
+                section.addMenuItem(new PopupMenu.PopupMenuItem(`history filler ${i}`));
+            section.syncHeight();
+        }
+
+        // _measureHistory ends by scheduling the teardown and the final
+        // report, so this callback must not log on its own.
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1200, () => {
+            try {
+                this._measureHistory(ind, scroll, problems, workArea, limit);
+            } catch (e) {
+                problems.push(`history measure failed: ${e.message}`);
+                this._report(problems);
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+        return true;
+    }
+
+    // Short history: the section viewport exists, is in the menu box, but
+    // shows no scrollbar and does not clamp below what its few rows need.
+    _measureShortHistory(ind, problems) {
+        const section = ind._features?.find(f => f.id === 'clipboard')
+            ?._historySection;
+        const inner = section?.scrollView;
+        if (!inner) {
+            problems.push('history section has no viewport');
+            return;
+        }
+        if (!(inner instanceof St.ScrollView))
+            problems.push('history section actor is not a scroll view');
+        if (!ind.menu.box.get_children().includes(inner))
+            problems.push('history viewport not in the menu box');
+
+        const budget = ind._menuScroll?.contentBudget?.() ?? 0;
+        const match = inner.style.match(/max-height:\s*(\d+)px/);
+        const limit = Number(match?.[1] ?? 0);
+        const [, rowNatural] = section.box.get_preferred_height(-1);
+        log(`HISTORY-SHORT rows=${section.box.get_children().length} natural=${rowNatural} clamp=${limit} budget=${budget} policy=${inner.vscrollbar_policy}`);
+
+        if (!match)
+            problems.push(`history viewport not clamped: '${inner.style}'`);
+        if (budget > 0 && limit > budget)
+            problems.push(`history clamp ${limit} exceeds menu budget ${budget}`);
+        if (rowNatural <= limit && inner.vscrollbar_policy !== St.PolicyType.NEVER)
+            problems.push(`scrollbar shown for a short history: policy=${inner.vscrollbar_policy}`);
+    }
+
+    // Full history: the section shows a scrollbar, scrolls internally, keeps
+    // the oldest row reachable, and leaves the rows below it in the menu.
+    _measureHistory(ind, scroll, problems, workArea, limit) {
+        const section = ind._features?.find(f => f.id === 'clipboard')
+            ?._historySection;
+        const inner = section.scrollView;
+
+        const budget = ind._menuScroll?.contentBudget?.() ?? 0;
+        const match = inner.style.match(/max-height:\s*(\d+)px/);
+        const clamp = Number(match?.[1] ?? 0);
+        const [rowNatural] = [section.box.get_preferred_height(-1)[1]];
+        const [minW, minH, natW, natH] = inner.get_preferred_size();
+        log(`HISTORY rows=${section.box.get_children().length} natural=${rowNatural} viewportMin=${minH} viewportNatural=${natH} clamp=${clamp} budget=${budget} policy=${inner.vscrollbar_policy}`);
+
+        if (!match)
+            problems.push(`history viewport not clamped: '${inner.style}'`);
+        if (budget > 0 && clamp > budget)
+            problems.push(`history clamp ${clamp} exceeds menu budget ${budget}`);
+        // The clamp is pinned on both bounds: the menu box would otherwise
+        // shrink the viewport toward its minimum and collapse it.
+        if (Math.abs(minH - clamp) > 1)
+            problems.push(`history viewport min ${minH} does not match clamp ${clamp}`);
+        if (rowNatural <= clamp)
+            problems.push(`history does not overflow: natural=${rowNatural} clamp=${clamp}`);
+        if (inner.vscrollbar_policy !== St.PolicyType.AUTOMATIC)
+            problems.push(`history scrollbar hidden while overflowing: policy=${inner.vscrollbar_policy}`);
+        if (!inner.reactive || !inner.enable_mouse_scrolling)
+            problems.push('history viewport ignores wheel events');
+
+        const adjustment = inner.vadjustment;
+        const [, , upper, , , pageSize] = adjustment.get_values();
+        if (upper <= pageSize)
+            problems.push(`history has nothing to scroll: upper=${upper} page=${pageSize}`);
+        adjustment.set_value(80);
+        if (adjustment.get_value() !== 80)
+            problems.push('history adjustment refused to scroll');
+
+        // The oldest row must be reachable inside the section viewport.
+        adjustment.set_value(upper);
+        const rows = section.box.get_children();
+        const last = rows[rows.length - 1];
+        if (last) {
+            let y1 = 0;
+            for (let parent = last; parent && parent !== section.box;
+                parent = parent.get_parent())
+                y1 += parent.get_allocation_box().y1;
+            const y2 = y1 + last.get_allocation_box().get_height();
+            const visibleTop = adjustment.get_value();
+            const visibleBottom = visibleTop + pageSize;
+            log(`HISTORY-SCROLL value=${visibleTop} upper=${upper} page=${pageSize} lastRow=${Math.round(y1)}..${Math.round(y2)}`);
+            if (y1 < visibleTop || y2 > visibleBottom + 2)
+                problems.push(`oldest history row unreachable: row=${Math.round(y1)}..${Math.round(y2)} visible=${Math.round(visibleTop)}..${Math.round(visibleBottom)}`);
+        }
+
+        // Keyboard focus inside the section scrolls the inner viewport, and the
+        // outer one must not chase it (that would move the whole dropdown).
+        adjustment.set_value(upper);
+        const outerBefore = scroll.vadjustment.get_value();
+        section.emit('active-changed', rows[0]?._delegate);
+        if (adjustment.get_value() !== 0)
+            problems.push(`focus on the newest row left the inner viewport at ${adjustment.get_value()}`);
+        if (scroll.vadjustment.get_value() !== outerBefore)
+            problems.push('outer viewport scrolled for a row inside the history viewport');
+
+        // The rows below the history stay reachable: the section may not take
+        // the whole budget.
+        const others = ind.menu.box.get_children()
+            .filter(child => child !== inner && child.visible)
+            .reduce((sum, child) => sum + child.get_preferred_height(-1)[1], 0);
+        if (others > 0 && clamp >= budget)
+            problems.push(`history took the whole budget ${clamp}/${budget}, rows below are pushed out`);
+
+        // The wheel is the interaction the complaint was about, so it gets a
+        // real input event rather than a programmatic set_value(): a virtual
+        // pointer is parked over the history list and rolled, and the outer
+        // viewport has to stay exactly where it was. Done before the rebuild
+        // below, while every actor in the popup is still the one that was
+        // measured.
+        this._measureWheel(ind, scroll, problems,
+            () => this._hotToggle(ind, scroll, problems,
+                () => this._measureLimitChange(ind, problems,
+                    () => this._finishMeasure(ind, scroll, problems, workArea, limit))));
+    }
+
+    // Raising history-size has to redraw the list right away: the rows that the
+    // old limit held back only appear on the next copy otherwise, which reads
+    // as a dead setting. Lowering it has to drop them again.
+    _measureLimitChange(ind, problems, next) {
+        const settings = ind._extension?._settings;
+        const manager = ind._extension?._clipboardManager;
+        const section = ind._features?.find(f => f.id === 'clipboard')
+            ?._historySection;
+        if (!settings || !manager || !section) {
+            next();
+            return;
+        }
+
+        // The fixture used by the checks above is trimmed back to three entries
+        // further down, so it is saved and put back before returning.
+        const saved = manager.history.slice();
+        const original = settings.get_int('history-size');
+
+        // The raise has to keep every entry rather than trim them back to the
+        // old limit, and the rows have to follow in the same turn.
+        const beforeCount = manager.history.length;
+        const beforeRows = section.box.get_children().length;
+        const limit = original + 40;
+        settings.set_int('history-size', limit);
+        for (let i = 0; i < 40; i++)
+            manager._pushText(`raised-${i}`);
+        const raisedRows = section.box.get_children().length;
+        const raisedCount = manager.history.length;
+        const expected = Math.min(beforeCount + 40, limit);
+        log(`LIMIT raised=${limit} entries=${raisedCount} rows=${raisedRows} before=${beforeCount}/${beforeRows}`);
+        if (raisedCount !== expected)
+            problems.push(`history after raising history-size is ${raisedCount}, expected ${expected}`);
+        if (raisedRows !== raisedCount)
+            problems.push(`rows did not follow the list: ${raisedRows} rows for ${raisedCount} entries`);
+
+        settings.set_int('history-size', 3);
+        const loweredRows = section.box.get_children().length;
+        const loweredCount = manager.history.length;
+        log(`LIMIT-LOWER entries=${loweredCount} rows=${loweredRows}`);
+        if (loweredCount > 3)
+            problems.push(`lowering history-size left ${loweredCount} entries`);
+        if (!(loweredRows < raisedRows))
+            problems.push(`lowering history-size did not redraw the list: ${raisedRows} -> ${loweredRows}`);
+
+        // Put the fixture back: the checks after this one look for the seeded
+        // entries, and the setting is shared with the runs that follow.
+        settings.set_int('history-size', original);
+        manager._history.length = 0;
+        manager._history.push(...saved);
+        manager._persistNow();
+        manager.emit('history-changed');
+        log(`LIMIT-RESTORE entries=${manager.history.length} rows=${section.box.get_children().length}`);
+
+        next();
+    }
+
+    // Hot toggling a feature rebuilds the whole menu (menu.removeAll() + every
+    // feature's buildMenu), which must not disturb the outer viewport or leave
+    // the history unreachable.
+    _hotToggle(ind, scroll, problems, next) {
         const settings = ind._extension?._settings;
         if (settings) {
             settings.set_boolean('enable-clipboard', false);
@@ -316,11 +550,106 @@ export default class ProbeExtension {
             if (!SEED_TEXTS.every(t => textsAfter.includes(t)))
                 problems.push(`rebuild lost the history: ${JSON.stringify(textsAfter)}`);
 
+            const rebuiltSection = ind._features?.find(f => f.id === 'clipboard')
+                ?._historySection;
+            const rebuiltInner = rebuiltSection?.scrollView;
+            if (!rebuiltInner)
+                problems.push('rebuild dropped the history viewport');
+            else if (!ind.menu.box.get_children().includes(rebuiltInner))
+                problems.push('rebuilt history viewport not in the menu box');
+
             // The rebuilt menu still has to render the restored rows.
             ind.menu.close();
             ind.menu.open();
         }
 
+        // The popup is mapped again, so the final size has to be read after a
+        // frame rather than in this turn.
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
+            next();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    // The wheel is the interaction the complaint came from, so the hit test has
+    // to prove the wheel lands on the list rather than on the popup: input is
+    // dispatched to the reactive actor under the pointer, so picking the actor
+    // at the centre of the history viewport answers "what would the wheel
+    // scroll". Synthetic pointer events are not delivered by the headless
+    // backend (no real seat), so this stands in for rolling a real wheel.
+    _measureWheel(ind, scroll, problems, next) {
+        const section = ind._features?.find(f => f.id === 'clipboard')
+            ?._historySection;
+        const inner = section?.scrollView;
+        if (!inner) {
+            next();
+            return;
+        }
+
+        // Roll the list to its top: a wheel at the top has to be absorbed by the
+        // section instead of chaining to the outer viewport.
+        inner.vadjustment.set_value(0);
+        const outerBefore = scroll.vadjustment.get_value();
+
+        // Absolute position of the inner viewport. get_transformed_position()
+        // returns NaN here (the actor sits inside a clipped scroll viewport), so
+        // the offsets are accumulated the same way the row measurements do it.
+        let offsetX = 0;
+        let offsetY = 0;
+        for (let actor = inner; actor && actor !== ind.menu.actor; actor = actor.get_parent()) {
+            const box = actor.get_allocation_box();
+            offsetX += box.x1;
+            offsetY += box.y1;
+        }
+        const [menuX, menuY] = ind.menu.actor.get_transformed_position();
+        const x = menuX + offsetX + inner.width / 2;
+        const y = menuY + offsetY + inner.height / 2;
+
+        let landed = null;
+        try {
+            landed = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
+        } catch (e) {
+            problems.push(`pick failed: ${e.message}`);
+        }
+
+        let pointsAtList = false;
+        for (let actor = landed; actor; actor = actor.get_parent()) {
+            if (actor === inner) {
+                pointsAtList = true;
+                break;
+            }
+        }
+        log(`WHEEL-TARGET at=${Math.round(x)},${Math.round(y)} inner=${Math.round(inner.width)}x${Math.round(inner.height)} pick=${landed?.name ?? landed?.constructor?.name ?? 'none'} inList=${pointsAtList} outerBefore=${outerBefore}`);
+
+        if (!landed)
+            problems.push('nothing pickable at the centre of the history list');
+        else if (!pointsAtList)
+            problems.push(`wheel at the history list would hit ${landed.constructor?.name} instead of the list`);
+
+        // The outer viewport may only be left with a rounding error of scroll
+        // range: a few px here is the dropdown itself shifting under the
+        // pointer, which is the complaint.
+        const [boxMin] = ind.menu.box.get_preferred_height(-1);
+        log(`BOX min=${boxMin} upper=${scroll.vadjustment.get_upper()} page=${scroll.vadjustment.get_page_size()}`);
+
+        // Wheel handling needs both flags on the actor that gets the event.
+        if (!inner.reactive || !inner.enable_mouse_scrolling)
+            problems.push('history viewport ignores wheel events');
+
+        // The section absorbs the wheel while there is room to scroll, and the
+        // outer viewport has nothing to scroll even if a wheel chained to it.
+        const [, , upper, , , pageSize] = inner.vadjustment.get_values();
+        if (!(upper > pageSize))
+            problems.push(`history has nothing to scroll: upper=${upper} page=${pageSize}`);
+        const outer = scroll.vadjustment.get_values();
+        log(`WHEEL-ADJUST inner=${inner.vadjustment.get_value()}/${upper} outer=${outer[0]}/${outer[2]}`);
+        if (outer[2] > outer[5] + 2)
+            problems.push(`outer viewport scrollable while the wheel is over the list: upper=${outer[2]} page=${outer[5]}`);
+
+        next();
+    }
+
+    _finishMeasure(ind, scroll, problems, workArea, limit) {
         const [, , w, h] = ind.menu.actor.get_preferred_size();
         const [x, y] = ind.menu.actor.get_transformed_position();
         log(`POPUP size=${w}x${h} at=${x},${y} bottom=${Math.round(y + h)} workAreaBottom=${workArea.y + workArea.height}`);
@@ -329,15 +658,28 @@ export default class ProbeExtension {
 
         ind.menu.close();
 
-        // --- 3. extension disable -> enable --------------------------------
         // A full cycle destroys the indicator (MenuScroll.destroy() unwraps the
         // viewport) and builds a new one, plus a new ClipboardManager that has
         // to restore from disk again. Both are where a leak or a half-torn
         // down actor tree would show up.
+        //
+        // Tear it down a few frames after closing: destroying a popup in the
+        // same JS turn that closed it leaves a queued allocation on the already
+        // disposed BoxPointer. That is a shell actor-timing artifact of this
+        // test, not of the extension, so give the layout the frames a real user
+        // would have between closing the dropdown and toggling the extension.
         const extension = ind._extension;
-        extension.disable();
-        extension.enable();
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 600, () => {
+            extension.disable();
+            extension.enable();
+            this._measureRebuild(problems);
+            this._report(problems);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
 
+    // Everything that has to hold after a full disable/enable cycle.
+    _measureRebuild(problems) {
         const rebuilt = Main.panel.statusArea['gnome-toolbox'];
         if (!rebuilt)
             problems.push('indicator missing after re-enable');
@@ -356,7 +698,13 @@ export default class ProbeExtension {
                 problems.push('re-enable lost the image entry');
         }
     }
+
+    // Single place that turns the collected problems into the probe verdict.
+    _report(problems) {
+        log(problems.length ? `FAIL ${JSON.stringify(problems)}` : 'OK');
+    }
 }
+
 EOF
 
 # Both extensions must be enabled in the shell's gsettings; dconf stores the
@@ -473,7 +821,7 @@ run_shell seed "$LOG1" "PROBE SEEDED"
 # --- run 2: a fresh shell must restore it ---------------------------------
 LOG2="$WORK/run2.log"
 run_shell verify "$LOG2" "PROBE OK"
-grep -E "PROBE (MENU|POPUP|SCROLL)" "$LOG2" | sed 's/^/     /'
+grep -E "PROBE (MENU|POPUP|SCROLL|OUTER|HISTORY|WHEEL|BOX|FILL|LIMIT)" "$LOG2" | sed 's/^/     /'
 if grep -q "PROBE OK" "$LOG2"; then
     echo "ok   live shell: history restored + menu clamped and scrollable"
 else

@@ -250,7 +250,7 @@ export default class GnomeToolboxPreferences extends ExtensionPreferences {
     _clipboardGroup(settings) {
         const group = new Adw.PreferencesGroup({title: '剪贴板'});
 
-        const sizeRow = spinRow('历史条数', '最多保留多少条记录', 1, 100);
+        const sizeRow = spinRow('历史条数', '最多保留多少条记录，列表可分页滚动', 1, 500);
         bindSpin(settings, 'history-size', sizeRow);
         group.add(sizeRow);
 

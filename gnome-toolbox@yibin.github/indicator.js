@@ -26,16 +26,20 @@ class ToolboxIndicator extends PanelMenu.Button {
         // The shared dropdown grows with every feature (clipboard history
         // alone can be dozens of rows), so it is wrapped in a viewport clamped
         // to the work area; without it the rows below the screen edge are
-        // unreachable. The shell side of that contract lives here.
-        this._menuScroll = new MenuScroll(this.menu, {
+        // unreachable. The shell side of that contract lives here, and feature
+        // sections with their own viewport (core/scrollsection.js) reuse it
+        // through `menuHost`.
+        this._menuHost = {
             availableHeight: () => this._availableMenuHeight(),
+            contentBudget: () => this._menuScroll?.contentBudget() ?? 0,
             ensureVisible: (scrollView, actor) =>
                 ensureActorVisibleInScrollView(scrollView, actor),
             onLayoutChanged: callback => {
                 const id = Main.layoutManager.connect('monitors-changed', callback);
                 return () => Main.layoutManager.disconnect(id);
             },
-        });
+        };
+        this._menuScroll = new MenuScroll(this.menu, this._menuHost);
 
         this._actor = new St.BoxLayout({
             orientation: Clutter.Orientation.HORIZONTAL,
@@ -66,6 +70,12 @@ class ToolboxIndicator extends PanelMenu.Button {
         // px, the work area is physical px, CSS lengths (arrow rise) are
         // logical px.
         return (workArea.height - margins) / scaleFactor - arrowRise;
+    }
+
+    // Shell-side contract for the dropdown: work area, focus scrolling, layout
+    // changes. Shared with features that own a viewport inside the menu.
+    get menuHost() {
+        return this._menuHost;
     }
 
     // Rebuild the panel actor strip and the dropdown menu from the given
