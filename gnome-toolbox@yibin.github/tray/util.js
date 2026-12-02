@@ -226,7 +226,11 @@ class CancellableChild extends Gio.Cancellable {
         if (parent && !(parent instanceof Gio.Cancellable))
             throw TypeError('Not a valid cancellable');
 
-        super._init({parent});
+        // `parent` is CONSTRUCT_ONLY: GObject rejects `undefined`, and callers
+        // legitimately pass nothing while their own cancellable is still being
+        // created (DBusProxy gets a name-owner signal during init_async, which
+        // runs _requestLayoutUpdate() before _cancellable exists).
+        super._init({parent: parent ?? null});
 
         if (parent) {
             if (parent.is_cancelled()) {

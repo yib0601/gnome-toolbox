@@ -41,7 +41,7 @@ export const DBusProxy = GObject.registerClass({
         }
 
         this._signalIds.push(this.connect('notify::g-name-owner', () => {
-            if (!this.gNameOwner) {
+            if (!this.gNameOwner && this._cancellable) {
                 this._cancellable.cancel();
                 this._cancellable = new Gio.Cancellable();
             }
