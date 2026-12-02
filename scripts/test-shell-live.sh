@@ -829,10 +829,15 @@ our_js_errors() {
 # away from itself, so killing only the wrapper leaves an orphan shell holding
 # the private XDG_RUNTIME_DIR, and the next run then talks to the *old* shell
 # (its stale dconf/dbus state) instead of a fresh one.
+#
+# --no-x11 is not cosmetic either: without it mutter starts Xwayland first, and
+# on a host where Xwayland cannot bind a display the shell blocks in that wait
+# and never reaches startup-complete — the log shows no "GNOME Shell started"
+# and no probe output, which reads like an extension failure but is Xwayland.
 run_shell() {
     local mode=$1 logfile=$2 marker=$3 pid deadline
     setsid dbus-run-session -- env GTB_PROBE_MODE="$mode" \
-        gnome-shell --headless --virtual-monitor 1280x800 > "$logfile" 2>&1 &
+        gnome-shell --headless --no-x11 --virtual-monitor 1280x800 > "$logfile" 2>&1 &
     pid=$!
     deadline=$((SECONDS + RUN_TIMEOUT))
     while [ "$SECONDS" -lt "$deadline" ]; do
