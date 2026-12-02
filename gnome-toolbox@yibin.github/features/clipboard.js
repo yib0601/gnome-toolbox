@@ -639,8 +639,22 @@ export class ClipboardManager extends Signals.EventEmitter {
             this._history.length = max;
     }
 
+    // The history is newest-first: index 0 is the row shown at the top and the
+    // entry the dedup baseline tracks. Picking an entry anywhere in the list
+    // re-copies it, so it moves back to that front slot.
+    _promoteEntry(entry) {
+        const idx = this._history.indexOf(entry);
+        if (idx <= 0)
+            return;
+        this._history.splice(idx, 1);
+        this._history.unshift(entry);
+        this._persistNow();
+        this.emit('history-changed');
+    }
+
     setClip(entry) {
         this._lastContent = this._entrySignature(entry);
+        this._promoteEntry(entry);
         if (entry.kind === 'image') {
             this._writeImageBytes(entry.bytes, entry.mediaType);
             return;
@@ -977,9 +991,13 @@ export class ClipboardFeature extends PanelFeature {
             ? new Map()
             : new Map(this._historyRows.map(row => [row.signature, row]));
         const rows = [];
-        // Placed newest-last while walking backwards, so every row lands above
-        // the one that follows it and the final child order is newest-first.
-        let above = null;
+        // Clutter stacks a row *above* a sibling by putting it later in the
+        // children list, and a box lays the children out in that same order —
+        // so "above" paints and lays out *lower*. Walking from the oldest entry
+        // to the newest, each new row is therefore placed below the previous
+        // one (set_child_below_sibling), which makes the newest entry the first
+        // child and the top row.
+        let below = null;
 
         for (let i = history.length - 1; i >= 0; i--) {
             const entry = history[i];
@@ -994,8 +1012,8 @@ export class ClipboardFeature extends PanelFeature {
                 section.addMenuItem(item);
                 row = {signature, item};
             }
-            section.box.set_child_above_sibling(row.item.actor, above);
-            above = row.item.actor;
+            section.box.set_child_below_sibling(row.item.actor, below);
+            below = row.item.actor;
             rows.unshift(row);
         }
 

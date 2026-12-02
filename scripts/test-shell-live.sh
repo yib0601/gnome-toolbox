@@ -521,6 +521,32 @@ export default class ProbeExtension {
         if (addedRows !== addedEntries)
             problems.push(`bulk render added ${addedRows} rows for ${addedEntries} entries`);
 
+        // The list has to read newest-first. Clutter's "above" is a stacking
+        // term: a child placed above a sibling is laid out *later*, so the
+        // naive direction renders the oldest copy at the top. The rows this
+        // measure added straight to the section ("history filler …") are not
+        // managed by the render, so only the leading managed rows are compared.
+        const feature = ind._features?.find(f => f.id === 'clipboard');
+        const managed = feature?._historyRows?.length ?? 0;
+        const rowItems = section.box.get_children()
+            .slice(0, managed)
+            .map(child => child._delegate);
+        const labelText = item => item?.label?.text ?? '';
+        if (!labelText(rowItems[0]).startsWith('bulk entry 119'))
+            problems.push(`newest row is not at the top: ${JSON.stringify(labelText(rowItems[0]))}`);
+        if (!labelText(rowItems[rowItems.length - 1]).startsWith('bulk entry 0 '))
+            problems.push(`oldest row is not at the bottom: ${JSON.stringify(labelText(rowItems[rowItems.length - 1]))}`);
+
+        // Selecting a row re-copies it and has to promote it to the front of
+        // the history, so the rows are in the same order as the list the next
+        // time the menu opens.
+        const promoted = manager.history[manager.history.length - 1];
+        manager.setClip(promoted);
+        if (manager.history[0] !== promoted)
+            problems.push('selected entry did not move to the front of the history');
+        if (!labelText(section.box.get_children()[0]._delegate).startsWith('bulk entry 0 '))
+            problems.push('selected entry did not move to the top row');
+
         // The clamp is read off the style string, not off the allocation: the
         // string is what syncHeight() just wrote, and waiting a frame would
         // also let the outer viewport settle and hide a real overflow.
