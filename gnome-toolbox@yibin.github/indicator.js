@@ -19,6 +19,14 @@ class ToolboxIndicator extends PanelMenu.Button {
     _init(extension, settings) {
         super._init(0.0, 'ToolboxIndicator');
 
+        // BoxPointer anchors a left-aligned (arrowAlignment 0) menu's left
+        // edge at the source's anchor point. The source anchor defaults to the
+        // button's center (sourceAlignment 0.5), which is why the popup used
+        // to start halfway across the indicator strip. Pin the anchor to the
+        // content box's left edge so the popup opens flush with the
+        // indicator's left edge and grows to the right.
+        this.menu.setSourceAlignment(0.0);
+
         this._extension = extension;
         this._settings = settings;
         this._features = [];
